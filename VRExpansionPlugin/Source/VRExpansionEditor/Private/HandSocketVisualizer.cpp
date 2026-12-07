@@ -188,7 +188,7 @@ void FHandSocketVisualizer::DrawVisualization(const UActorComponent* Component, 
 		BoneScale = 1.0f - ((View->ViewLocation - HandComponent->GetComponentLocation()).SizeSquared() / FMath::Square(100.0f));
 		BoneScale = FMath::Clamp(BoneScale, 0.2f, 1.0f);
 		PDI->SetHitProxy(newHitProxy);
-		PDI->DrawPoint(HandComponent->GetComponentLocation(), FLinearColor::Green, 20.f * BoneScale, SDPG_Foreground);
+		PDI->DrawPoint(HandComponent->GetHandSocketVisualizationLocation(), FLinearColor::Green, 20.f * BoneScale, SDPG_Foreground);
 		PDI->SetHitProxy(NULL);
 		newHitProxy = nullptr;
 

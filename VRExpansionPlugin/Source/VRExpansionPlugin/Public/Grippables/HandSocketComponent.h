@@ -385,6 +385,13 @@ public:
 	virtual FTransform GetHandSocketTransform(UGripMotionControllerComponent* QueryController, bool bIgnoreOnlySnapMesh = false);
 
 #if WITH_EDITOR
+	// Component-visualizer hook: the stock green HandSocket point is drawn at this world
+	// location. Subclasses with a physical offset can return the resolved seat instead of the
+	// raw component transform without changing authored component data.
+	virtual FVector GetHandSocketVisualizationLocation() const { return GetComponentLocation(); }
+#endif
+
+#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 #if WITH_EDITORONLY_DATA
