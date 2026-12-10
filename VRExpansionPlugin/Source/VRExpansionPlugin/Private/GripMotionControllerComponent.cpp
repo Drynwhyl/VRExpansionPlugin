@@ -6602,6 +6602,10 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 		}
 	}
 
+	// A script that injects post-handle settings owns the final drive values: that is the stock contract
+	// (the hook runs immediately before the drive is pushed), and UGS_Physics/GS_Melee depend on it.
+	bool bScriptInjectedDrives = false;
+
 	// They forgot to make a single chaos::FPhysicsBody version of the write lock....
 	bool bExecutedPhys = FPhysicsCommand::ExecuteWrite(PhysicsActor, PhysicsActor, [&](/*const FPhysicsActorHandle& Actor*/Chaos::FPhysicsObject* PhysActor, Chaos::FPhysicsObject* PhysActorNULL)
 	{
@@ -6918,6 +6922,7 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 						if (Script && Script->IsScriptActive() && Script->InjectPostPhysicsHandle())
 						{
 							Script->HandlePostPhysicsHandle(this, HandleInfo);
+							bScriptInjectedDrives = true;
 						}
 					}
 				}
@@ -6979,6 +6984,7 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 						if (Script && Script->IsScriptActive() && Script->InjectPostPhysicsHandle())
 						{
 							Script->HandlePostPhysicsHandle(this, HandleInfo);
+							bScriptInjectedDrives = true;
 						}
 					}
 				}
@@ -7015,8 +7021,12 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 	// Hybrid-with-physics distinguishes a clear grip (stiff, tight tracking) from a colliding one
 	// (normal stiffness, yields to the world) through the hybrid multiplier. The handle above was
 	// built from the raw grip stiffness, so publish the current state's value explicitly; a grip
-	// re-created while still in contact must stay soft.
-	SetGripConstraintStiffnessAndDamping(&NewGrip, !NewGrip.bColliding);
+	// re-created while still in contact must stay soft. A script that injected post-handle settings
+	// already published its own values, so keep them — publishing here replaced the weight ceilings.
+	if (!bScriptInjectedDrives)
+	{
+		SetGripConstraintStiffnessAndDamping(&NewGrip, !NewGrip.bColliding);
+	}
 
 	// Bind to further updates in order to keep it alive
 	if (bUseActorHandle && !rBodyInstance->OnRecalculatedMassProperties().IsBoundToObject(this))
