@@ -7021,9 +7021,17 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 	// Hybrid-with-physics distinguishes a clear grip (stiff, tight tracking) from a colliding one
 	// (normal stiffness, yields to the world) through the hybrid multiplier. The handle above was
 	// built from the raw grip stiffness, so publish the current state's value explicitly; a grip
-	// re-created while still in contact must stay soft. A script that injected post-handle settings
-	// already published its own values, so keep them — publishing here replaced the weight ceilings.
-	if (!bScriptInjectedDrives)
+	// re-created while still in contact must stay soft.
+	//
+	// A script that injected post-handle settings already published its own values, so publishing here
+	// replaced them (the weight ceilings, inert from 2026-11-23). Skip it for those grips — but only for
+	// the non-hybrid collision types: on a hybrid grip a script may inject nothing on a given tick (stock
+	// GS_Melee does not fill drives on its one-hand path), and skipping this correction there would leave
+	// the surviving handle at raw stiffness with no contact edge to fix it. Hybrid therefore keeps its
+	// exact previous behaviour; a post-handle script combined with a hybrid grip stays unpreserved.
+	const bool bKeepInjectedDrives = bScriptInjectedDrives
+		&& NewGrip.GripCollisionType != EGripCollisionType::InteractiveHybridCollisionWithPhysics;
+	if (!bKeepInjectedDrives)
 	{
 		SetGripConstraintStiffnessAndDamping(&NewGrip, !NewGrip.bColliding);
 	}
