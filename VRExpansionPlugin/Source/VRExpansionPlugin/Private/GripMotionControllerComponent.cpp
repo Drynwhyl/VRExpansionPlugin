@@ -240,6 +240,31 @@ namespace {
 	in the middle of being accessed by the render thread */
 	FCriticalSection CritSect;
 
+	// A post-handle script hook owns the final drives only when it actually changed them: several stock
+	// scripts skip filling their settings on some ticks (GS_Melee's one-hand path), so invoking the hook
+	// is not evidence of a drive write.
+	bool DidDrive(const FConstraintDrive& A, const FConstraintDrive& B)
+	{
+		return A.bEnablePositionDrive != B.bEnablePositionDrive
+			|| A.bEnableVelocityDrive != B.bEnableVelocityDrive
+			|| !FMath::IsNearlyEqual(A.Stiffness, B.Stiffness, 0.01f)
+			|| !FMath::IsNearlyEqual(A.Damping, B.Damping, 0.01f)
+			|| !FMath::IsNearlyEqual(A.MaxForce, B.MaxForce, 0.01f);
+	}
+
+	bool DidLinearDriveChange(const FLinearDriveConstraint& A, const FLinearDriveConstraint& B)
+	{
+		return DidDrive(A.XDrive, B.XDrive) || DidDrive(A.YDrive, B.YDrive) || DidDrive(A.ZDrive, B.ZDrive);
+	}
+
+	bool DidAngularDriveChange(const FAngularDriveConstraint& A, const FAngularDriveConstraint& B)
+	{
+		return A.AngularDriveMode != B.AngularDriveMode
+			|| DidDrive(A.SlerpDrive, B.SlerpDrive)
+			|| DidDrive(A.TwistDrive, B.TwistDrive)
+			|| DidDrive(A.SwingDrive, B.SwingDrive);
+	}
+
 } // anonymous namespace
 
 namespace GripUEMotionController {
@@ -6921,8 +6946,14 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 					{
 						if (Script && Script->IsScriptActive() && Script->InjectPostPhysicsHandle())
 						{
+							const FLinearDriveConstraint LinBefore = HandleInfo->LinConstraint;
+							const FAngularDriveConstraint AngBefore = HandleInfo->AngConstraint;
 							Script->HandlePostPhysicsHandle(this, HandleInfo);
-							bScriptInjectedDrives = true;
+							if (DidLinearDriveChange(LinBefore, HandleInfo->LinConstraint)
+								|| DidAngularDriveChange(AngBefore, HandleInfo->AngConstraint))
+							{
+								bScriptInjectedDrives = true;
+							}
 						}
 					}
 				}
@@ -6983,8 +7014,14 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 					{
 						if (Script && Script->IsScriptActive() && Script->InjectPostPhysicsHandle())
 						{
+							const FLinearDriveConstraint LinBefore = HandleInfo->LinConstraint;
+							const FAngularDriveConstraint AngBefore = HandleInfo->AngConstraint;
 							Script->HandlePostPhysicsHandle(this, HandleInfo);
-							bScriptInjectedDrives = true;
+							if (DidLinearDriveChange(LinBefore, HandleInfo->LinConstraint)
+								|| DidAngularDriveChange(AngBefore, HandleInfo->AngConstraint))
+							{
+								bScriptInjectedDrives = true;
+							}
 						}
 					}
 				}
@@ -7023,15 +7060,11 @@ bool UGripMotionControllerComponent::SetUpPhysicsHandle(const FBPActorGripInform
 	// built from the raw grip stiffness, so publish the current state's value explicitly; a grip
 	// re-created while still in contact must stay soft.
 	//
-	// A script that injected post-handle settings already published its own values, so publishing here
-	// replaced them (the weight ceilings, inert from 2026-11-23). Skip it for those grips — but only for
-	// the non-hybrid collision types: on a hybrid grip a script may inject nothing on a given tick (stock
-	// GS_Melee does not fill drives on its one-hand path), and skipping this correction there would leave
-	// the surviving handle at raw stiffness with no contact edge to fix it. Hybrid therefore keeps its
-	// exact previous behaviour; a post-handle script combined with a hybrid grip stays unpreserved.
-	const bool bKeepInjectedDrives = bScriptInjectedDrives
-		&& NewGrip.GripCollisionType != EGripCollisionType::InteractiveHybridCollisionWithPhysics;
-	if (!bKeepInjectedDrives)
+	// A script that actually published post-handle drives already supplied the values this call would
+	// overwrite (the weight ceilings, inert from 2026-11-23 until this guard). The flag records a real
+	// change, not merely a hook invocation, so a script that skips filling its settings on a tick — stock
+	// GS_Melee's one-hand path — still gets this correction.
+	if (!bScriptInjectedDrives)
 	{
 		SetGripConstraintStiffnessAndDamping(&NewGrip, !NewGrip.bColliding);
 	}
