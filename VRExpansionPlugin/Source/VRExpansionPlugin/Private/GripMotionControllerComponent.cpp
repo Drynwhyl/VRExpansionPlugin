@@ -5212,6 +5212,11 @@ void UGripMotionControllerComponent::CalculateGripVelocity(FBPActorGripInformati
 	GripToFill.LastVelWorldTrans = CurTrans;
 }
 
+bool UGripMotionControllerComponent::SweepHybridGripComponent(UPrimitiveComponent* PrimComp, const FTransform& BaseTransform, const FTransform& RequestTransform, const FComponentQueryParams& Params, TArray<FHitResult>& OutHits)
+{
+	return GetWorld() && PrimComp && GetWorld()->ComponentSweepMulti(OutHits, PrimComp, BaseTransform.GetLocation(), RequestTransform.GetLocation(), RequestTransform.GetRotation(), Params);
+}
+
 void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformation> &GrippedObjectsArray, const FTransform & ParentTransform, float DeltaTime, bool bReplicatedArray)
 {
 	if (GrippedObjectsArray.Num())
@@ -5686,13 +5691,14 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 						{
 							Grip->bColliding = true;
 						}
-						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit
-						else if (!HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
+						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit;
+						// skeletal roots are exempt because their root-local box can miss distal finger contacts.
+						else if (!Cast<USkeletalMeshComponent>(root) && !HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
 						{
 							Grip->bColliding = false;
 						}
 						// Check our target rotation
-						else if (GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
+						else if (SweepHybridGripComponent(root, BaseTransform, WorldTransform, Params, Hits) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
 						{
 							// Assume true by default, will revert if checking ignored below
 							Grip->bColliding = true;
@@ -5716,7 +5722,7 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 								// We need to also check the other rotation here as a fallback
 								if (bLerpCollisions && !Grip->bColliding)
 								{
-									if (bLerpCollisions && GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), root->GetComponentRotation(), Params))
+									if (bLerpCollisions && SweepHybridGripComponent(root, BaseTransform, FTransform(root->GetComponentRotation(), WorldTransform.GetLocation(), WorldTransform.GetScale3D()), Params, Hits))
 									{
 										for (const FHitResult& Hit : Hits)
 										{
@@ -5731,7 +5737,7 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 							}
 						}
 						// Check the other rotation
-						else if (bLerpCollisions && GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), root->GetComponentRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
+						else if (bLerpCollisions && SweepHybridGripComponent(root, BaseTransform, FTransform(root->GetComponentRotation(), WorldTransform.GetLocation(), WorldTransform.GetScale3D()), Params, Hits) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
 						{
 							// Assume true by default, will revert if checking ignored below
 							Grip->bColliding = true;
