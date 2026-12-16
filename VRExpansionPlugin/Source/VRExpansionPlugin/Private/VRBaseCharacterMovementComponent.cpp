@@ -53,8 +53,6 @@ UVRBaseCharacterMovementComponent::UVRBaseCharacterMovementComponent(const FObje
 
 	AdditionalVRInputVector = FVector::ZeroVector;	
 	CustomVRInputVector = FVector::ZeroVector;
-	DescentVRInputVector = FVector::ZeroVector;
-	LastClimbingDescentDisplacement = FVector::ZeroVector;
 	TrackingLossThreshold = 6000.f;
 	bApplyAdditionalVRInputVectorAsNegative = true;
 	bHadExtremeInput = false;
@@ -122,8 +120,6 @@ void UVRBaseCharacterMovementComponent::OnMovementModeChanged(EMovementMode Prev
 
 	// Clear out the old custom input vector, it will pollute the pool now that all modes allow it.
 	CustomVRInputVector = FVector::ZeroVector;
-	DescentVRInputVector = FVector::ZeroVector;
-	LastClimbingDescentDisplacement = FVector::ZeroVector;
 
 	if (PreviousMovementMode == EMovementMode::MOVE_Custom && PreviousCustomMode == (uint8)EVRCustomMovementMode::VRMOVE_Seated)
 	{
@@ -227,7 +223,6 @@ bool UVRBaseCharacterMovementComponent::ClientUpdatePositionAfterServerUpdate()
 	// Store out our custom properties to restore after replaying
 	const FVRMoveActionArray Orig_MoveActions = MoveActionArray;
 	const FVector Orig_CustomInput = CustomVRInputVector;
-	const FVector Orig_DescentInput = DescentVRInputVector;
 	const EVRConjoinedMovementModes Orig_VRReplicatedMovementMode = VRReplicatedMovementMode;
 	const FVector Orig_RequestedVelocity = RequestedVelocity;
 	const bool Orig_HasRequestedVelocity = HasRequestedVelocity();
@@ -293,7 +288,6 @@ bool UVRBaseCharacterMovementComponent::ClientUpdatePositionAfterServerUpdate()
 	// Restore our move actions
 	MoveActionArray = Orig_MoveActions;
 	CustomVRInputVector = Orig_CustomInput;
-	DescentVRInputVector = Orig_DescentInput;
 	VRReplicatedMovementMode = Orig_VRReplicatedMovementMode;
 	RequestedVelocity = Orig_RequestedVelocity;
 	SetHasRequestedVelocity(Orig_HasRequestedVelocity);
@@ -439,7 +433,6 @@ void UVRBaseCharacterMovementComponent::TickComponent(float DeltaTime, enum ELev
 				// Make sure these are cleaned out for the next frame
 				AdditionalVRInputVector = FVector::ZeroVector;
 				CustomVRInputVector = FVector::ZeroVector;
-				DescentVRInputVector = FVector::ZeroVector;
 			}
 
 			if (bRunControlRotationInMovementComponent && CharacterOwner->IsLocallyControlled())
@@ -821,7 +814,6 @@ void UVRBaseCharacterMovementComponent::AddCustomReplicatedMovement(FVector Move
 void UVRBaseCharacterMovementComponent::ClearCustomReplicatedMovement()
 {
 	CustomVRInputVector = FVector::ZeroVector;
-	DescentVRInputVector = FVector::ZeroVector;
 }
 
 void UVRBaseCharacterMovementComponent::CheckServerAuthedMoveAction()
@@ -1328,12 +1320,6 @@ bool UVRBaseCharacterMovementComponent::VRClimbStepUp(const FVector& GravDir, co
 
 void UVRBaseCharacterMovementComponent::PhysCustom_Climbing(float deltaTime, int32 Iterations)
 {
-	LastClimbingDescentDisplacement = FVector::ZeroVector;
-	static int32 DescentPhysicsLogCounter = 0;
-	const bool bLogDescentPhysics = bLogClimbDescent
-		&& (++DescentPhysicsLogCounter % 30 == 0)
-		&& (!CustomVRInputVector.IsNearlyZero() || !DescentVRInputVector.IsNearlyZero());
-
 	if (deltaTime < MIN_TICK_TIME)
 	{
 		return;
@@ -1360,7 +1346,7 @@ void UVRBaseCharacterMovementComponent::PhysCustom_Climbing(float deltaTime, int
 	bJustTeleported = false;
 
 	FVector OldLocation = UpdatedComponent->GetComponentLocation();
-	const FVector Adjusted = /*(Velocity * deltaTime) + */CustomVRInputVector - DescentVRInputVector;
+	const FVector Adjusted = /*(Velocity * deltaTime) + */CustomVRInputVector;
 	FVector Delta = Adjusted + AdditionalVRInputVector;
 	bool bZeroDelta = Delta.IsNearlyZero();
 
@@ -1380,7 +1366,7 @@ void UVRBaseCharacterMovementComponent::PhysCustom_Climbing(float deltaTime, int
 		if (Hit.Time < 1.f)
 		{
 			const FVector GravDir = FVector(0.f, 0.f, -1.f);
-			const FVector VelDir = Adjusted.GetSafeNormal();//Velocity.GetSafeNormal();
+			const FVector VelDir = (CustomVRInputVector).GetSafeNormal();//Velocity.GetSafeNormal();
 			const float UpDown = GravDir | VelDir;
 
 			//bool bSteppedUp = false;
@@ -1429,31 +1415,6 @@ void UVRBaseCharacterMovementComponent::PhysCustom_Climbing(float deltaTime, int
 
 	// Revert to old max step height
 	MaxStepHeight = OldMaxStepHeight;
-
-	FVector DescentStartLocation = FVector::ZeroVector;
-	bool bDescentSweepStarted = false;
-
-	// Rail descent gets its own sweep. The ordinary climbing pull above and AdditionalVRInputVector
-	// cannot pollute the achieved displacement that the climbing component uses to advance anchors.
-	if (!bSteppedUp && !DescentVRInputVector.IsNearlyZero())
-	{
-		DescentStartLocation = UpdatedComponent->GetComponentLocation();
-		bDescentSweepStarted = true;
-		FHitResult DescentHit(1.f);
-		SafeMoveUpdatedComponent(DescentVRInputVector, UpdatedComponent->GetComponentQuat(), true, DescentHit);
-
-		if (DescentHit.Time < 1.f)
-		{
-			HandleImpact(DescentHit, deltaTime, DescentVRInputVector);
-			SlideAlongSurface(DescentVRInputVector, 1.f - DescentHit.Time,
-				DescentHit.Normal, DescentHit, true);
-		}
-
-		LastClimbingDescentDisplacement =
-			UpdatedComponent->GetComponentLocation() - DescentStartLocation;
-	}
-
-	bZeroDelta = bZeroDelta && LastClimbingDescentDisplacement.IsNearlyZero();
 
 	if (bSteppedUp)
 	{
@@ -1509,23 +1470,6 @@ void UVRBaseCharacterMovementComponent::PhysCustom_Climbing(float deltaTime, int
 		// Auto Align to the new floor normal
 		// Set gravity direction to the new floor normal
 		AutoTraceAndSetCharacterToNewGravity(CurrentFloor.HitResult, deltaTime);
-	}
-
-	// Floor fitting and penetration recovery can undo some or all of the raw sweep. Anchors must use
-	// the final capsule displacement, not the transient pre-floor movement that put them below the floor.
-	if (bDescentSweepStarted)
-	{
-		LastClimbingDescentDisplacement =
-			UpdatedComponent->GetComponentLocation() - DescentStartLocation;
-	}
-
-	if (bLogDescentPhysics)
-	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("CrDescent: VRE ordinary %s descent-in %s achieved %s net-body %s stepped %d"),
-			*Adjusted.ToCompactString(), *DescentVRInputVector.ToCompactString(),
-			*LastClimbingDescentDisplacement.ToCompactString(),
-			*(UpdatedComponent->GetComponentLocation() - OldLocation).ToCompactString(), bSteppedUp ? 1 : 0);
 	}
 
 	if(!bSteppedUp || !SetDefaultPostClimbMovementOnStepUp)
