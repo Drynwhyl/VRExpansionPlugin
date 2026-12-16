@@ -449,9 +449,7 @@ public:
 	UPROPERTY()
 		TObjectPtr<UPoseableMeshComponent> HandVisualizerComponent;
 
-	// Upstream ships this Transient, so assigned visualization meshes evaporate on
-	// save or restart. We persist it: pose authoring must survive between sessions.
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Hand Visualization")
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Transient, Category = "Hand Visualization")
 		TObjectPtr<USkeletalMesh> VisualizationMesh;
 
 	// If we should show the visualization mesh
@@ -469,14 +467,6 @@ public:
 
 	void PositionVisualizationMesh();
 	void HideVisualizationMesh();
-
-	/**
-	 * Off-hand preview hook. A subclass returns true to draw its own off-hand preview:
-	 * OutSocketRelativeTransform is the preview mesh transform relative to this socket and
-	 * OutMesh a replacement mesh (null keeps VisualizationMesh). Returning false keeps the
-	 * built-in mirrored-mesh drawing.
-	 */
-	virtual bool GetOffHandPreviewTransform(FTransform& OutSocketRelativeTransform, USkeletalMesh*& OutMesh) { return false; }
 
 #endif
 
