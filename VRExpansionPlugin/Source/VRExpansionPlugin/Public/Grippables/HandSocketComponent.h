@@ -385,6 +385,13 @@ public:
 	virtual FTransform GetHandSocketTransform(UGripMotionControllerComponent* QueryController, bool bIgnoreOnlySnapMesh = false);
 
 #if WITH_EDITOR
+	// Component-visualizer hook: the stock green HandSocket point is drawn at this world
+	// location. Subclasses with a physical offset can return the resolved seat instead of the
+	// raw component transform without changing authored component data.
+	virtual FVector GetHandSocketVisualizationLocation() const { return GetComponentLocation(); }
+#endif
+
+#if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 #if WITH_EDITORONLY_DATA
@@ -442,7 +449,9 @@ public:
 	UPROPERTY()
 		TObjectPtr<UPoseableMeshComponent> HandVisualizerComponent;
 
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Transient, Category = "Hand Visualization")
+	// Upstream ships this Transient, so assigned visualization meshes evaporate on
+	// save or restart. We persist it: pose authoring must survive between sessions.
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Hand Visualization")
 		TObjectPtr<USkeletalMesh> VisualizationMesh;
 
 	// If we should show the visualization mesh
@@ -460,6 +469,14 @@ public:
 
 	void PositionVisualizationMesh();
 	void HideVisualizationMesh();
+
+	/**
+	 * Off-hand preview hook. A subclass returns true to draw its own off-hand preview:
+	 * OutSocketRelativeTransform is the preview mesh transform relative to this socket and
+	 * OutMesh a replacement mesh (null keeps VisualizationMesh). Returning false keeps the
+	 * built-in mirrored-mesh drawing.
+	 */
+	virtual bool GetOffHandPreviewTransform(FTransform& OutSocketRelativeTransform, USkeletalMesh*& OutMesh) { return false; }
 
 #endif
 

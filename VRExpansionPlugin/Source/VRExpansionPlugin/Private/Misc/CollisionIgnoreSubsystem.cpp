@@ -403,7 +403,9 @@ void UCollisionIgnoreSubsystem::SetComponentCollisionIgnoreState(bool bIterateCh
 		return;
 	}
 
-	if (Prim1->GetCollisionEnabled() == ECollisionEnabled::NoCollision || Prim2->GetCollisionEnabled() == ECollisionEnabled::NoCollision)
+	// Ticket 49: a removal must still retire its tracked record when either primitive has since
+	// lost collision (e.g. a destructing hand mesh). Only the add direction needs collision enabled.
+	if (bIgnoreCollision && (Prim1->GetCollisionEnabled() == ECollisionEnabled::NoCollision || Prim2->GetCollisionEnabled() == ECollisionEnabled::NoCollision))
 	{
 		UE_LOGF(VRE_CollisionIgnoreLog, Error, "Set Objects Ignore Collision called with one or more objects with no collision!! %ls, %ls", *Prim1->GetName(), *Prim2->GetName());
 		return;
@@ -557,20 +559,35 @@ void UCollisionIgnoreSubsystem::SetComponentCollisionIgnoreState(bool bIterateCh
 											newIgnorePair.FlipElements();
 										}
 
-										CollisionTrackedPairs[newPrimPair].PairArray.AddUnique(newIgnorePair);
+										// A recreated body with the same bone name replaces the old handle record:
+										// retire stale same-bone/different-handle entries so removals stay exact.
+										FCollisionIgnorePairArray& TrackedArray = CollisionTrackedPairs[newPrimPair];
+										TrackedArray.PairArray.RemoveAll([&newIgnorePair](const FCollisionIgnorePair& Existing)
+										{
+											const bool bSameBones =
+												(Existing.BoneName1 == newIgnorePair.BoneName1 && Existing.BoneName2 == newIgnorePair.BoneName2)
+												|| (Existing.BoneName1 == newIgnorePair.BoneName2 && Existing.BoneName2 == newIgnorePair.BoneName1);
+											const bool bSameBodies =
+												(Existing.Actor1 == newIgnorePair.Actor1 && Existing.Actor2 == newIgnorePair.Actor2)
+												|| (Existing.Actor1 == newIgnorePair.Actor2 && Existing.Actor2 == newIgnorePair.Actor1);
+											return bSameBones && !bSameBodies;
+										});
+										TrackedArray.PairArray.AddUnique(newIgnorePair);
 									}										
 								}
 							}
 							else if (pHandle1 && pHandle2)
 							{
-								if (IgnoreCollisionManager.IgnoresCollision(pHandle1, pHandle2))
+								// Release only pairs this subsystem acquired, and never decrement a pair
+								// another owner ignores (an authored PA joint, another subsystem). An owned
+								// record whose native pair is already gone is stale: nothing to decrement,
+								// but it would block a later acquisition, so it is retired here.
+								FCollisionIgnorePairArray* Tracked = CollisionTrackedPairs.Find(newPrimPair);
+								if (Tracked != nullptr && Tracked->PairArray.Contains(newIgnorePair))
 								{
-									IgnoreCollisionManager.RemoveIgnoreCollisions(pHandle1, pHandle2);
-
-									CollisionTrackedPairs[newPrimPair].PairArray.Remove(newIgnorePair);
-									if (CollisionTrackedPairs[newPrimPair].PairArray.Num() < 1)
+									if (IgnoreCollisionManager.IgnoresCollision(pHandle1, pHandle2))
 									{
-										CollisionTrackedPairs.Remove(newPrimPair);
+										IgnoreCollisionManager.RemoveIgnoreCollisions(pHandle1, pHandle2);
 									}
 
 									// If we don't have a map element for this pair, then add it now
@@ -579,10 +596,80 @@ void UCollisionIgnoreSubsystem::SetComponentCollisionIgnoreState(bool bIterateCh
 										RemovedPairs.Add(newPrimPair, FCollisionIgnorePairArray());
 									}
 									RemovedPairs[newPrimPair].PairArray.AddUnique(newIgnorePair);
+
+									Tracked->PairArray.Remove(newIgnorePair);
+									if (CollisionTrackedPairs.Contains(newPrimPair)
+										&& CollisionTrackedPairs[newPrimPair].PairArray.Num() < 1)
+									{
+										CollisionTrackedPairs.Remove(newPrimPair);
+									}
 								}
 							}
 						});
 				}
+			}
+		}
+	}
+
+	// Ticket 49: a removal retires only entries whose bodies no longer exist. Live entries were
+	// handled by the loop above; destroyed ones cannot be matched there (their handles must never
+	// be dereferenced) and would otherwise keep the primitive pair tracked forever. A per-bone
+	// removal therefore keeps the remaining bones' entries.
+	if (!bIgnoreCollision)
+	{
+		// Liveness is judged against the full body set of each skeletal side, never against the
+		// optional bone filter: a per-bone removal must keep the other bones' live entries. The cast
+		// does not depend on the iterate flags, so a bone-scoped request still knows the body set.
+		// A non-skeletal side cannot be enumerated and is never pruned here; a destroyed primitive
+		// is dropped by CheckActiveFilters.
+		USkeletalMeshComponent* LiveSkel1 = Cast<USkeletalMeshComponent>(Prim1);
+		USkeletalMeshComponent* LiveSkel2 = Cast<USkeletalMeshComponent>(Prim2);
+		const bool bSkeletal1 = LiveSkel1 != nullptr;
+		const bool bSkeletal2 = LiveSkel2 != nullptr;
+		TMap<FName, FPhysicsActorHandle> LiveBodies1;
+		TMap<FName, FPhysicsActorHandle> LiveBodies2;
+		if (bSkeletal1)
+		{
+			if (UPhysicsAsset* PhysAsset = LiveSkel1->GetPhysicsAsset())
+			{
+				LiveSkel1->ForEachBodyBelow(NAME_None, true, false, [PhysAsset, &LiveBodies1](FBodyInstance* BI)
+				{
+					LiveBodies1.Add(PhysAsset->SkeletalBodySetups[BI->InstanceBodyIndex]->BoneName, BI->ActorHandle);
+				});
+			}
+		}
+		if (bSkeletal2)
+		{
+			if (UPhysicsAsset* PhysAsset = LiveSkel2->GetPhysicsAsset())
+			{
+				LiveSkel2->ForEachBodyBelow(NAME_None, true, false, [PhysAsset, &LiveBodies2](FBodyInstance* BI)
+				{
+					LiveBodies2.Add(PhysAsset->SkeletalBodySetups[BI->InstanceBodyIndex]->BoneName, BI->ActorHandle);
+				});
+			}
+		}
+		auto IsLiveBody = [](bool bSkeletal, const TMap<FName, FPhysicsActorHandle>& LiveBodies, FName BoneName, const FPhysicsActorHandle& Handle)
+		{
+			if (!bSkeletal)
+			{
+				return true;
+			}
+			const FPhysicsActorHandle* Found = LiveBodies.Find(BoneName);
+			return Found != nullptr && *Found == Handle;
+		};
+		if (FCollisionIgnorePairArray* Tracked = CollisionTrackedPairs.Find(newPrimPair))
+		{
+			Tracked->PairArray.RemoveAll([&](const FCollisionIgnorePair& Pair)
+			{
+				const bool bForward = IsLiveBody(bSkeletal1, LiveBodies1, Pair.BoneName1, Pair.Actor1)
+					&& IsLiveBody(bSkeletal2, LiveBodies2, Pair.BoneName2, Pair.Actor2);
+				const bool bReversed = IsLiveBody(bSkeletal2, LiveBodies2, Pair.BoneName1, Pair.Actor1)
+					&& IsLiveBody(bSkeletal1, LiveBodies1, Pair.BoneName2, Pair.Actor2);
+				return !bForward && !bReversed;
+			});
+			if (Tracked->PairArray.Num() < 1)
+			{
+				CollisionTrackedPairs.Remove(newPrimPair);
 			}
 		}
 	}

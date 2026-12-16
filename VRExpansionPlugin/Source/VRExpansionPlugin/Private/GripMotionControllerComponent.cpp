@@ -3,6 +3,7 @@
 #include "GripMotionControllerComponent.h"
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GripMotionControllerComponent)
 
+#include "SkeletalHybridSweep.h"
 #include "VRExpansionFunctionLibrary.h"
 #include "IHeadMountedDisplay.h"
 #include "HeadMountedDisplayTypes.h"
@@ -52,6 +53,7 @@
 #include "PhysicsProxy/SingleParticlePhysicsProxy.h"
 #include "Chaos/ChaosConstraintSettings.h"
 #include "Chaos/PhysicsObject.h"
+#include "Physics/Experimental/ChaosInterfaceWrapper.h"
 #include "PhysicsEngine/PhysicsObjectExternalInterface.h"
 #include "Chaos/PhysicsObjectInterface.h"
 
@@ -138,6 +140,158 @@ namespace {
 	}
 
 } // anonymous namespace
+
+// Ticket 47 decision diagnostics: set cr.HybridSweepTrace 1 to log hybrid-sweep
+// collision-state transitions at the existing decision point (before any handle or
+// transform action), 2 to also compare the corrected query against the stock query
+// per body and log disagreements. Off by default, bounded, never authoritative.
+static TAutoConsoleVariable<int32> CVarHybridSweepTrace(
+	TEXT("cr.HybridSweepTrace"),
+	0,
+	TEXT("Trace VRE hybrid-sweep collision decisions. 1 logs state transitions, 2 also logs corrected-vs-stock query disagreements. 0 off. Default 0."));
+
+struct FSkeletalSweepScoredHit
+{
+	FHitResult Hit;
+	int32 BodyIndex = -1;
+	int32 ShapeType = -1;
+	FTransform Bi0;
+	FTransform Bend;
+};
+
+bool SkeletalHybridSweep(
+	UWorld* World,
+	UPrimitiveComponent* PrimComp,
+	const FTransform& Cbase,
+	const FTransform& Crequest,
+	const FComponentQueryParams& Params,
+	TArray<FHitResult>& OutHits,
+	FSkeletalSweepFirstHit* OutFirstHit)
+{
+	OutHits.Reset();
+	if (OutFirstHit)
+	{
+		*OutFirstHit = FSkeletalSweepFirstHit();
+	}
+	if (!World || !PrimComp)
+	{
+		return false;
+	}
+
+	const ECollisionChannel TraceChannel = PrimComp->GetCollisionObjectType();
+	const FCollisionResponseParams ResponseParams(PrimComp->GetCollisionResponseToChannels());
+
+	const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(PrimComp);
+	// Eligibility is tested on true scales: the component's own scale plus the passed
+	// base/request scales. A scaled skeletal root keeps the stock sweep (and its
+	// preexisting behavior) instead of silently taking the body-frame path.
+	const bool bUnitScale = PrimComp->GetComponentScale().Equals(FVector(1.0f), 1e-4f)
+		&& Cbase.GetScale3D().Equals(FVector(1.0f), 1e-4f)
+		&& Crequest.GetScale3D().Equals(FVector(1.0f), 1e-4f);
+	if (!SkelComp || !bUnitScale)
+	{
+		return World->ComponentSweepMulti(OutHits, PrimComp, Cbase.GetLocation(), Crequest.GetLocation(), Crequest.GetRotation(), Params);
+	}
+
+	const FTransform C0 = FTransform(PrimComp->GetComponentTransform().GetRotation(), PrimComp->GetComponentTransform().GetLocation(), FVector(1.0f));
+
+	TArray<Chaos::FPhysicsObject*> PhysicsObjects = PrimComp->GetAllPhysicsObjects();
+	FLockedReadPhysicsObjectExternalInterface Interface = FPhysicsObjectExternalInterface::LockRead(PhysicsObjects);
+
+	PhysicsObjects = PhysicsObjects.FilterByPredicate(
+		[&Interface](Chaos::FPhysicsObject* Object)
+		{
+			return !Interface->AreAllDisabled({ &Object, 1 });
+		});
+
+	const int32 bTraceDisagreement = (CVarHybridSweepTrace.GetValueOnGameThread() >= 2) ? 1 : 0;
+	TArray<FHitResult> TempHits;
+	TArray<FSkeletalSweepScoredHit> ScoredHits;
+	bool bHaveBlockingHit = false;
+
+	int32 BodyIndex = 0;
+	for (Chaos::FPhysicsObjectHandle Object : PhysicsObjects)
+	{
+		const FTransform Bi0 = Interface->GetTransform(Object);
+		const FTransform Li = Bi0.GetRelativeTransform(C0);
+		const FTransform Bstart = Li * Cbase;
+		const FTransform Bend = Li * Crequest;
+
+		FComponentQueryParams ParamsCopy{ Params };
+		TSet<uint32> ActorsToExclude;
+		for (uint32 ActorID : ParamsCopy.GetIgnoredSourceObjects())
+		{
+			ActorsToExclude.Add(ActorID);
+		}
+		ParamsCopy.ClearIgnoredSourceObjects();
+		TArray<Chaos::FShapeInstanceProxy*> Shapes = Interface->GetAllThreadShapes({ &Object, 1 });
+		for (Chaos::FShapeInstanceProxy* Shape : Shapes)
+		{
+			const Chaos::Filter::FInstanceData InstanceData = ChaosInterface::GetFilterInstanceData(*Shape);
+			uint32 ShapeActorID = InstanceData.GetOwnerId();
+			ActorsToExclude.Add(ShapeActorID);
+		}
+
+		for (uint32 ActorID : ActorsToExclude)
+		{
+			ParamsCopy.AddIgnoredActor(ActorID);
+		}
+
+		for (Chaos::FShapeInstanceProxy* Shape : Shapes)
+		{
+			FPhysicsShapeHandle ShapeHandle{ Shape, nullptr };
+
+			check(ShapeHandle.IsValid());
+			if (!ShapeHandle.GetGeometry().IsConvex())
+			{
+				continue;
+			}
+
+			FPhysicsGeometryCollection GeomCollection = FPhysicsInterface::GetGeometryCollection(ShapeHandle);
+			TempHits.Reset();
+			const bool bShapeBlocking = FPhysicsInterface::GeomSweepMulti(World, GeomCollection, Bend.GetRotation(), TempHits, Bstart.GetLocation(), Bend.GetLocation(), TraceChannel, ParamsCopy, ResponseParams);
+			if (bShapeBlocking)
+			{
+				bHaveBlockingHit = true;
+			}
+			for (const FHitResult& ShapeHit : TempHits)
+			{
+				ScoredHits.Add({ ShapeHit, BodyIndex, (int32)FPhysicsInterface::GetShapeType(ShapeHandle), Bi0, Bend });
+			}
+		}
+
+		++BodyIndex;
+	}
+
+	// Same ordering as the stock component sweep (private engine comparator is out of reach here): earliest hit first.
+	// The transition trace reports the earliest-time blocking hit, so provenance follows the same order.
+	ScoredHits.Sort([](const FSkeletalSweepScoredHit& A, const FSkeletalSweepScoredHit& B) { return A.Hit.Time < B.Hit.Time; });
+	for (const FSkeletalSweepScoredHit& Scored : ScoredHits)
+	{
+		OutHits.Add(Scored.Hit);
+		if (OutFirstHit && !OutFirstHit->bHit && Scored.Hit.bBlockingHit)
+		{
+			OutFirstHit->bHit = true;
+			OutFirstHit->BodyIndex = Scored.BodyIndex;
+			OutFirstHit->ShapeType = Scored.ShapeType;
+			OutFirstHit->Bi0 = Scored.Bi0;
+			OutFirstHit->Bend = Scored.Bend;
+		}
+	}
+
+	if (bTraceDisagreement)
+	{
+		TArray<FHitResult> OldHits;
+		const bool bOldBlocking = World->ComponentSweepMulti(OldHits, PrimComp, Cbase.GetLocation(), Crequest.GetLocation(), Crequest.GetRotation(), Params);
+		if (bOldBlocking != bHaveBlockingHit)
+		{
+			UE_LOG(LogVRMotionController, Warning, TEXT("HybridSweep disagree bodies=%d old=%d new=%d"),
+				BodyIndex, bOldBlocking ? 1 : 0, bHaveBlockingHit ? 1 : 0);
+		}
+	}
+
+	return bHaveBlockingHit;
+}
 
 namespace GripUEMotionController {
 	// A scoped lock that must be explicitly locked and will unlock upon destruction if locked.
@@ -5682,17 +5836,20 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 							bDistanceBasedInterpolation = VRSettings->bHybridWithSweepUseDistanceBasedLerp;
 						}
 
+						FSkeletalSweepFirstHit FirstHybridHit;
 						if (Grip->bLockHybridGrip)
 						{
 							Grip->bColliding = true;
 						}
-						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit
-						else if (!HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
+						// Cheap box check first, if nothing blocking is near the sweep path then neither sweep below can hit.
+						// Skeletal roots must not take this shortcut: the root-local box can miss distal finger contacts.
+						else if (!Cast<USkeletalMeshComponent>(root) && !HybridSweepMayBlock(GetWorld(), root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), Params))
 						{
 							Grip->bColliding = false;
 						}
-						// Check our target rotation
-						else if (GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), WorldTransform.GetRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
+						// Check our target rotation. Skeletal bodies are swept in their own body frames
+						// (ticket 47); other callers keep the stock query.
+						else if (SkeletalHybridSweep(GetWorld(), root, BaseTransform, WorldTransform, Params, Hits, &FirstHybridHit) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
 						{
 							// Assume true by default, will revert if checking ignored below
 							Grip->bColliding = true;
@@ -5716,7 +5873,7 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 								// We need to also check the other rotation here as a fallback
 								if (bLerpCollisions && !Grip->bColliding)
 								{
-									if (bLerpCollisions && GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), root->GetComponentRotation(), Params))
+									if (bLerpCollisions && SkeletalHybridSweep(GetWorld(), root, BaseTransform, FTransform(root->GetComponentRotation(), WorldTransform.GetLocation(), WorldTransform.GetScale3D()), Params, Hits, &FirstHybridHit))
 									{
 										for (const FHitResult& Hit : Hits)
 										{
@@ -5731,7 +5888,7 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 							}
 						}
 						// Check the other rotation
-						else if (bLerpCollisions && GetWorld()->ComponentSweepMulti(Hits, root, BaseTransform.GetLocation(), WorldTransform.GetLocation(), root->GetComponentRotation(), Params) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
+						else if (bLerpCollisions && SkeletalHybridSweep(GetWorld(), root, BaseTransform, FTransform(root->GetComponentRotation(), WorldTransform.GetLocation(), WorldTransform.GetScale3D()), Params, Hits, &FirstHybridHit) && FHitResult::GetFirstBlockingHit(Hits) != nullptr)
 						{
 							// Assume true by default, will revert if checking ignored below
 							Grip->bColliding = true;
@@ -5757,6 +5914,30 @@ void UGripMotionControllerComponent::HandleGripArray(TArray<FBPActorGripInformat
 						else
 						{
 							Grip->bColliding = false;
+						}
+
+						// Ticket 47 decision trace (opt-in cr.HybridSweepTrace): emitted before any handle
+						// or transform action, so a transition line proves the collision branch ran first.
+						if (CVarHybridSweepTrace.GetValueOnGameThread() >= 1 && Grip->bColliding != bWasColliding)
+						{
+							const FHitResult* FirstBlocking = nullptr;
+							for (const FHitResult& HybridHit : Hits)
+							{
+								if (HybridHit.bBlockingHit)
+								{
+									FirstBlocking = &HybridHit;
+									break;
+								}
+							}
+							const int32 bHandlePaused = (GripHandle && GripHandle->bIsPaused) ? 1 : 0;
+							UE_LOG(LogVRMotionController, Warning, TEXT("HybridSweep flip target=%s was=%d now=%d hit=%s chan=%d body=%d shape=%d Bi0=%s Bend=%s paused=%d"),
+								*GetNameSafe(actor),
+								bWasColliding ? 1 : 0, Grip->bColliding ? 1 : 0,
+								FirstBlocking ? *FString::Printf(TEXT("%s.%s"), *GetNameSafe(FirstBlocking->GetActor()), *GetNameSafe(FirstBlocking->GetComponent())) : TEXT("clear"),
+								(int32)root->GetCollisionObjectType(),
+								FirstHybridHit.BodyIndex, FirstHybridHit.ShapeType,
+								*FirstHybridHit.Bi0.ToString(), *FirstHybridHit.Bend.ToString(),
+								bHandlePaused);
 						}
 
 						if (!Grip->bColliding)
