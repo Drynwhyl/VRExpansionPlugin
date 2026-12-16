@@ -148,6 +148,8 @@ struct TStructOpsTypeTraits<FGripComponentEndPhysicsTickFunction> : public TStru
 	};
 };
 
+struct FComponentQueryParams;
+
 /**
 * An override of the MotionControllerComponent that implements position replication and Gripping with grip replication and controllable late updates per object.
 */
@@ -1263,6 +1265,9 @@ public:
 
 	// Splitting logic into separate function
 	void HandleGripArray(TArray<FBPActorGripInformation> &GrippedObjectsArray, const FTransform & ParentTransform, float DeltaTime, bool bReplicatedArray = false);
+
+	// Hybrid grip sweep hook; subclasses may sweep skeletal limbs in their own body frames.
+	virtual bool SweepHybridGripComponent(UPrimitiveComponent* PrimComp, const FTransform& BaseTransform, const FTransform& RequestTransform, const FComponentQueryParams& Params, TArray<FHitResult>& OutHits);
 
 	// Gets the world transform of a grip, modified by secondary grips, returns if it has a valid transform, if not then this tick will be skipped for the object
 	bool GetGripWorldTransform(TArray<UVRGripScriptBase*>& GripScripts, float DeltaTime,FTransform & WorldTransform, const FTransform &ParentTransform, FBPActorGripInformation &Grip, AActor * actor, UPrimitiveComponent * root, bool bRootHasInterface, bool bActorHasInterface, bool bIsForTeleport, bool &bForceADrop);
